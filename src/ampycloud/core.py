@@ -290,8 +290,11 @@ def run(
     chunk.find_slices()
     # ... then the grouping ...
     chunk.find_groups()
-    # ... and the layering.
+    # ... the layering ...
     chunk.find_layers()
+    # ... and optional downsampling.
+    if chunk.prms["DOWNSAMPLING_PRMS"]["min_sep_vals"] is not None:
+        chunk.downsample_layers()
 
     logger.info("End of the ampycloud run in %.1f s", (datetime.now() - starttime).total_seconds())
 

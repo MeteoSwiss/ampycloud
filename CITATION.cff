@@ -15,6 +15,9 @@ authors:
     given-names: Néstor
   - family-names: Juda
     given-names: Przemysław
+  - family-names: Chen
+    given-names: Junhao
+    affiliation: "SIGS, Tsinghua University"
 title: ampycloud
 identifiers:
   - type: doi

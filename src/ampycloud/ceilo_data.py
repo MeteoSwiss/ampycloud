@@ -195,30 +195,84 @@ class CeiloChunk(AbstractChunk, MetarizeMixin):
             self.prms["BASE_LVL_HEIGHT_PERC"],
         )
 
-    def _get_min_sep_for_height(self, height: float) -> float:
+    @staticmethod
+    def _validate_min_sep_prms(
+        min_sep_lims: list[Union[int, float]],
+        min_sep_vals: list[Union[int, float]],
+        lims_name: str = "MIN_SEP_LIMS",
+        vals_name: str = "MIN_SEP_VALS",
+    ) -> None:
+        """Validate altitude-dependent minimum separation parameters.
+
+        Args:
+            min_sep_lims (list): Height thresholds separating the ``min_sep_vals`` bins.
+            min_sep_vals (list): Minimum separation values for each height bin.
+            lims_name (str, optional): Parameter name used in error messages for limits.
+            vals_name (str, optional): Parameter name used in error messages for values.
+
+        Raises:
+            AmpycloudError: If parameters are not lists, ``min_sep_vals`` is empty,
+                ``len(min_sep_lims) != len(min_sep_vals) - 1``, any separation value is
+                negative, or ``min_sep_lims`` is not strictly increasing.
+
+        """
+        if not isinstance(min_sep_vals, list) or not isinstance(min_sep_lims, list):
+            raise AmpycloudError(
+                f'"{lims_name}" and "{vals_name}" must be lists. '
+                f"Got {lims_name}={min_sep_lims!r} and {vals_name}={min_sep_vals!r}."
+            )
+        if len(min_sep_vals) == 0:
+            raise AmpycloudError(f'"{vals_name}" must contain at least one value. Got {min_sep_vals}.')
+        if len(min_sep_lims) != len(min_sep_vals) - 1:
+            raise AmpycloudError(
+                f'"{lims_name}" must have one less item than "{vals_name}".'
+                f"Got {lims_name} {min_sep_lims} "
+                f"and {vals_name} {min_sep_vals}.",
+            )
+        if any(
+            isinstance(val, bool) or not isinstance(val, (int, float, np.number)) or not np.isfinite(val) or val < 0
+            for val in min_sep_vals
+        ):
+            raise AmpycloudError(f'"{vals_name}" values must be finite and non-negative. Got {min_sep_vals}.')
+        if any(
+            isinstance(lim, bool) or not isinstance(lim, (int, float, np.number)) or not np.isfinite(lim)
+            for lim in min_sep_lims
+        ):
+            raise AmpycloudError(f'"{lims_name}" values must be finite numbers. Got {min_sep_lims}.')
+        if any(b <= a for a, b in zip(min_sep_lims, min_sep_lims[1:])):
+            raise AmpycloudError(f'"{lims_name}" must be strictly increasing. Got {min_sep_lims}.')
+
+    def _get_min_sep_for_height(
+        self,
+        height: float,
+        min_sep_lims: Optional[list[Union[int, float]]] = None,
+        min_sep_vals: Optional[list[Union[int, float]]] = None,
+    ) -> float:
         """Get the minimum separation for a given height.
 
         Args:
             height (float): The height for which we want to know the minimum
                 separation.
+            min_sep_lims (list, optional): Height thresholds separating the separation bins.
+                Defaults to ``self.prms["MIN_SEP_LIMS"]``.
+            min_sep_vals (list, optional): Minimum separation values for each height bin.
+                Defaults to ``self.prms["MIN_SEP_VALS"]``.
 
         Returns:
             float: The minimum separation for the given height.
 
         Raises:
-            AmpycloudError: If the length of MIN_SEP_LIMS is not one less than
-                MIN_SEP_VALS
+            AmpycloudError: If the length of ``min_sep_lims`` is not one less than
+                ``min_sep_vals``, if any separation value is negative, or if ``min_sep_lims``
+                is not strictly increasing.
 
         """
-        if len(self.prms["MIN_SEP_LIMS"]) != len(self.prms["MIN_SEP_VALS"]) - 1:
-            raise AmpycloudError(
-                '"MIN_SEP_LIMS" must have one less item than "MIN_SEP_VALS".'
-                f"Got MIN_SEP_LIMS {self.prms['MIN_SEP_LIMS']} "
-                f"and MIN_SEP_VALS {self.prms['MIN_SEP_VALS']}.",
-            )
+        lims = self.prms["MIN_SEP_LIMS"] if min_sep_lims is None else min_sep_lims
+        vals = self.prms["MIN_SEP_VALS"] if min_sep_vals is None else min_sep_vals
+        self._validate_min_sep_prms(lims, vals)
 
-        min_sep_val_id = np.searchsorted(self.prms["MIN_SEP_LIMS"], height)
-        min_sep = self.prms["MIN_SEP_VALS"][min_sep_val_id]
+        min_sep_val_id = int(np.searchsorted(lims, height))
+        min_sep = float(vals[min_sep_val_id])
         logger.info("Height: %.1f", height)
         logger.info("min_sep value: %.1f", min_sep)
         return min_sep
@@ -275,66 +329,88 @@ class CeiloChunk(AbstractChunk, MetarizeMixin):
             which="slices",
         )
 
+    def _merge_close_clusters(
+        self,
+        which: str,
+        min_sep_lims: list[Union[int, float]],
+        min_sep_vals: list[Union[int, float]],
+        lims_name: str = "MIN_SEP_LIMS",
+        vals_name: str = "MIN_SEP_VALS",
+    ) -> None:
+        """Merge groups or layers whose base heights are closer than the altitude-dependent
+        minimum separation.
+
+        Algorithm steps:
+            1. Validate separation parameters and calculate preliminary cluster base heights.
+            2. Start from the bottom and search for the first two clusters that are too close.
+            3. Merge these clusters, recalculate the merged base height, and keep ascending order.
+            4. Repeat steps 2 and 3 until all remaining clusters are sufficiently separated.
+
+        The reason this is done iteratively is that there can be multiple overlaps.
+        In these cases merging two clusters often separates their new (combined)
+        base height far enough from the base height of the next cluster above.
+        Doing the merging all at once would thus lead to unwanted overgrouping.
+
+        Attention: This method only updates cluster IDs in ``self.data``, not amounts.
+        Call :py:meth:`metarize` afterwards to recompute cloud amounts and statistics.
+
+        """
+        self._validate_min_sep_prms(min_sep_lims, min_sep_vals, lims_name=lims_name, vals_name=vals_name)
+
+        prelim, cids = self._setup_sligrolay_pdf(which)
+        if len(prelim) <= 1:
+            return
+
+        prelim = self._calculate_sligrolay_base_height(which, prelim, cids)
+        prelim = prelim.sort_values("height_base").reset_index(drop=True)
+
+        id_col = which[:-1] + "_id"
+
+        while len(prelim) > 1:
+            min_seps = prelim["height_base"].apply(
+                self._get_min_sep_for_height,
+                min_sep_lims=min_sep_lims,
+                min_sep_vals=min_sep_vals,
+            )
+            base_height_diffs = prelim["height_base"].diff()
+            # create a boolean series to select values, fillna is necessary as
+            # first entry of diff will be nan
+            lt_min_sep_indexer = (base_height_diffs < min_seps).fillna(False)
+            if not lt_min_sep_indexer.any():
+                break
+
+            # start with the two lowest clusters that are too close
+            idx = int(prelim[lt_min_sep_indexer].index[0])
+            # diff() assigns h[k] - h[k-1] to k, so merge clusters k and k-1 into k-1
+            lower_cid = prelim["cluster_id"].iloc[idx - 1]
+            upper_cid = prelim["cluster_id"].iloc[idx]
+            self.data.loc[self.data[id_col] == upper_cid, id_col] = lower_cid
+
+            # drop the merged upper cluster and reset index so there are no gaps
+            prelim = prelim.drop(index=idx).reset_index(drop=True)
+
+            # recalculate base height for the merged cluster and maintain ascending height order
+            prelim.iloc[idx - 1, prelim.columns.get_loc("height_base")] = self._calculate_cluster_base_height(
+                which, lower_cid
+            )
+            prelim = prelim.sort_values("height_base").reset_index(drop=True)
+
     def _merge_close_groups(self) -> None:
         """Merge groups that are closer than the minimum separation at their
         respective heights.
-
-        Algorithm steps:
-            1. Calculate preliminary group base height
-            2. Start from bottom and search for the first two groups that are
-            too close.
-            3. Merge these groups and recalculate all base heights.
-            4. Repeat 2. and 3. until all groups are enough separated.
-
-        The reason this is done iteratively is that there can be multiple overlaps.
-        In these cases merging two groups often separates their new (combined)
-        base height far enough from the base height of the next layer above.
-        Doing the merging all at once would thus lead to unwanted overgrouping.
 
         Attention: This method only recalculates height, not amount! If you want
         to have the amounts of the merged groups you need to either call the private method
         _calculate_cloud_amount or the public metarize() method.
 
         """
-        # Let's setup a groups df and get the groups base height.
-        # setup pd.DataFrame to store slices/ groups/ layers
-        prelim_groups, cids = self._setup_sligrolay_pdf("groups")
-        # calculate bae height
-        prelim_groups = self._calculate_sligrolay_base_height("groups", prelim_groups, cids)
-        # Ordering by height
-        prelim_groups.sort_values("height_base", inplace=True)
-        prelim_groups.reset_index(drop=True, inplace=True)
-        # self.metarize('groups')
-        # prelim_groups = self.groups
-
-        min_seps_grp = prelim_groups["height_base"].apply(self._get_min_sep_for_height)
-        base_height_diffs = prelim_groups["height_base"].diff()
-        # create a boolean series to select values, fillna is necessary as
-        # first entry of diff will be nan
-        lt_min_sep_indexer = (base_height_diffs < min_seps_grp).fillna(False)
-        while len(prelim_groups[lt_min_sep_indexer]) > 0:
-            # start with the two lowest layers that are too close
-            idx = prelim_groups[lt_min_sep_indexer].index[0]
-            # set the group id in the ceilo data to id of group below
-            # note: diff() assigns the difference of series elements
-            # k, k-1 to k in the difference series. that is why we merge groups
-            # with indices k and k-1.
-            data_idxer = self.data["group_id"] == prelim_groups["cluster_id"].loc[idx]
-            self.data.loc[data_idxer, "group_id"] = prelim_groups["cluster_id"].iloc[idx - 1]
-            # drop the group
-            prelim_groups.drop(index=idx, inplace=True)
-            # resetting because we must not have index gaps in the next iteration
-            prelim_groups.reset_index(drop=True, inplace=True)
-            # now we recalculate the base height for the merged supergroup
-            data_idxer = self.data["group_id"] == prelim_groups["cluster_id"].iloc[idx - 1]
-            prelim_groups.iloc[idx - 1, prelim_groups.columns.get_loc("height_base")] = (
-                self._calculate_base_height_for_selection(data_idxer)
-            )
-            # as this changes base height, it is possible that we now are closer
-            # to another group, so we have to continue iteratively.
-            min_seps_grp = prelim_groups["height_base"].apply(self._get_min_sep_for_height)
-            base_height_diffs = prelim_groups["height_base"].diff()
-            lt_min_sep_indexer = (base_height_diffs < min_seps_grp).fillna(False)
+        self._merge_close_clusters(
+            "groups",
+            self.prms["MIN_SEP_LIMS"],
+            self.prms["MIN_SEP_VALS"],
+            lims_name="MIN_SEP_LIMS",
+            vals_name="MIN_SEP_VALS",
+        )
 
     def _build_slice_bundles(self) -> list:
         """Groups overlapping slices into bundles, marking isolated slices as such along the way.
@@ -569,6 +645,49 @@ class CeiloChunk(AbstractChunk, MetarizeMixin):
         self.metarize(
             which="layers",
         )
+
+    @log_func_call(logger)
+    def downsample_layers(
+        self,
+        min_sep_vals: Optional[list[Union[int, float]]] = None,
+        min_sep_lims: Optional[list[Union[int, float]]] = None,
+    ) -> None:
+        """Merge final cloud layers whose base heights are closer than an altitude-dependent
+        minimum separation, then re-metarize the resulting layers.
+
+        Intended as an optional final stage after :py:meth:`find_layers` to guarantee a
+        user-specified minimum vertical separation between all reported cloud layer bases.
+
+        Args:
+            min_sep_vals (list, optional): Minimum separation values (in ft) for each altitude bin.
+                Defaults to ``self.prms["DOWNSAMPLING_PRMS"]["min_sep_vals"]``. If ``None``,
+                downsampling is skipped.
+            min_sep_lims (list, optional): Height thresholds (in ft) separating the
+                ``min_sep_vals`` bins. Defaults to
+                ``self.prms["DOWNSAMPLING_PRMS"]["min_sep_lims"]``.
+
+        Raises:
+            AmpycloudError: If :py:meth:`find_layers` has not been executed yet, or if
+                ``min_sep_lims`` / ``min_sep_vals`` are invalid.
+
+        """
+        if self._layers is None:
+            raise AmpycloudError("Layering not yet done. You cannot downsample layers without finding layers first !")
+
+        vals = self.prms["DOWNSAMPLING_PRMS"]["min_sep_vals"] if min_sep_vals is None else min_sep_vals
+        if vals is None:
+            logger.info("Downsampling disabled (min_sep_vals is None); skipping.")
+            return
+
+        lims = self.prms["DOWNSAMPLING_PRMS"]["min_sep_lims"] if min_sep_lims is None else min_sep_lims
+        self._merge_close_clusters(
+            "layers",
+            lims,
+            vals,
+            lims_name="DOWNSAMPLING_PRMS.min_sep_lims",
+            vals_name="DOWNSAMPLING_PRMS.min_sep_vals",
+        )
+        self.metarize(which="layers")
 
     @property
     def n_slices(self) -> Union[None, int]:

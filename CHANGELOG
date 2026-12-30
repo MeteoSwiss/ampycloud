@@ -3,6 +3,10 @@ All notable changes to ampycloud will be documented in this file.
 The format is inspired from [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Added:
+ - [yisuanwang, 2026-12-30] Add optional final downsampling step (`CeiloChunk.downsample_layers` and `DOWNSAMPLING_PRMS`) to merge close cloud layers (fixes #88).
+
 ## [v2.2.1]
 ### Added:
  - [pjuda, 2026-09-14] Fix perc2okta function for consistency with referenced publication

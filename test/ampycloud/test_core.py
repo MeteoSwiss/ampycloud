@@ -148,3 +148,44 @@ def test_datetime():
 
     # and make sure it gets converted to str properly.
     assert out.ref_dt == "2022-01-26 00:00:00"
+
+
+def test_run_downsampling():
+    """Test optional final downsampling through core.run."""
+
+    from ampycloud.plots import diagnostic
+
+    n_ceilos = 4
+    lookback_time = 1200
+    rate = 30
+
+    mock_data = mocker.mock_layers(
+        n_ceilos,
+        lookback_time,
+        rate,
+        [
+            {"height": 1000, "height_std": 10, "sky_cov_frac": 0.5, "period": 100, "amplitude": 0},
+            {"height": 1600, "height_std": 10, "sky_cov_frac": 0.5, "period": 100, "amplitude": 0},
+            {"height": 6000, "height_std": 10, "sky_cov_frac": 0.5, "period": 100, "amplitude": 0},
+            {"height": 6600, "height_std": 10, "sky_cov_frac": 0.5, "period": 100, "amplitude": 0},
+        ],
+    )
+
+    # Without downsampling all 4 layers remain distinct
+    chunk_default = run(mock_data)
+    assert chunk_default.n_layers == 4
+
+    # Altitude-dependent downsampling: 500 ft below 5000 ft, 1000 ft above 5000 ft
+    chunk_alt = run(
+        mock_data,
+        prms={"DOWNSAMPLING_PRMS": {"min_sep_vals": [500, 1000], "min_sep_lims": [5000]}},
+    )
+    assert chunk_alt.n_layers == 3
+    assert dynamic.AMPYCLOUD_PRMS["DOWNSAMPLING_PRMS"]["min_sep_vals"] is None
+
+    # Uniform downsampling using default empty min_sep_lims
+    chunk_uniform = run(mock_data, prms={"DOWNSAMPLING_PRMS": {"min_sep_vals": [800]}})
+    assert chunk_uniform.n_layers == 2
+
+    # Diagnostic plotting must still succeed on downsampled chunks
+    diagnostic(chunk_alt, upto="layers", show=False)
