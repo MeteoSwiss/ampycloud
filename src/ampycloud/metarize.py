@@ -232,6 +232,34 @@ class MetarizeMixin:
 
         return pdf
 
+    def _calculate_cluster_base_height(self, which: str, cid: int) -> float:
+        """Calculate the base height for a single slice, group, or layer.
+
+        Args:
+            which (str): One of 'slices', 'groups', or 'layers'.
+            cid (int): Original ID of the slice, group, or layer.
+
+        Returns:
+            float: The calculated base height.
+
+        """
+        in_sligrolay = self.data[which[:-1] + "_id"] == cid
+        if self.prms["EXCLUDE_FOR_BASE_HEIGHT_CALC"] != []:
+            in_sligrolay_filtered = in_sligrolay * self.data["ceilo"].apply(
+                lambda x: x not in self.prms["EXCLUDE_FOR_BASE_HEIGHT_CALC"]
+            )
+            # We require a minimum of hits by the filtered ceilos that belong to the layer
+            # of interest. Otherwise fall back to using all ceilos for the calculation.
+            if in_sligrolay_filtered.sum() > self.prms["MAX_HITS_OKTA0"]:
+                in_sligrolay = in_sligrolay_filtered
+            else:
+                warnings.warn(
+                    "Not enough data after filtering to calculate cloud base height, "
+                    f"will fall back to use all data in group/ slice/ layer {cid}",
+                    AmpycloudWarning,
+                )
+        return self._calculate_base_height_for_selection(in_sligrolay)
+
     def _calculate_sligrolay_base_height(self, which: str, pdf: pd.DataFrame, cluster_ids: np.ndarray) -> pd.DataFrame:
         """Calculate base height for all slices/ groups/ layers.
 
@@ -245,24 +273,7 @@ class MetarizeMixin:
 
         """
         for ind, cid in enumerate(cluster_ids):
-            # Which hits are in this sli/gro/lay ?
-            in_sligrolay = self.data[which[:-1] + "_id"] == cid
-            if self.prms["EXCLUDE_FOR_BASE_HEIGHT_CALC"] != []:
-                in_sligrolay_filtered = in_sligrolay * self.data["ceilo"].apply(
-                    lambda x: x not in self.prms["EXCLUDE_FOR_BASE_HEIGHT_CALC"]
-                )
-                # We require a minimum of hits by the filtered ceilos that belong to the layer
-                # of interest. Otherwise fall back to using all ceilos for the calculation.
-                if in_sligrolay_filtered.sum() > self.prms["MAX_HITS_OKTA0"]:
-                    in_sligrolay = in_sligrolay_filtered
-                else:
-                    warnings.warn(
-                        "Not enough data after filtering to calculate cloud base height, "
-                        f"will fall back to use all data in group/ slice/ layer {cid}",
-                        AmpycloudWarning,
-                    )
-            # Compute the base height
-            pdf.iloc[ind, pdf.columns.get_loc("height_base")] = self._calculate_base_height_for_selection(in_sligrolay)
+            pdf.iloc[ind, pdf.columns.get_loc("height_base")] = self._calculate_cluster_base_height(which, cid)
         return pdf
 
     @log_func_call(logger)

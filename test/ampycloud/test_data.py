@@ -485,3 +485,233 @@ def test_localized_base_hgt_calc_fallback():
     chunk_filtered.find_groups()
     with pytest.warns(AmpycloudWarning, match="will fall back to use all data"):
         chunk_filtered.find_layers()
+    reset_prms()
+
+
+def test_downsample_layers_requires_find_layers():
+    """Test that downsample_layers raises an error when called before find_layers."""
+
+    mock_data = mocker.mock_layers(
+        2,
+        600,
+        30,
+        [{"height": 1000, "height_std": 10, "sky_cov_frac": 1.0, "period": 100, "amplitude": 0}],
+    )
+    chunk = CeiloChunk(mock_data)
+    with raises(AmpycloudError):
+        chunk.downsample_layers()
+
+    chunk.find_slices()
+    chunk.find_groups()
+    with raises(AmpycloudError):
+        chunk.downsample_layers()
+
+
+def test_downsample_layers_disabled_by_default():
+    """Test that downsampling is disabled by default and acts as a no-op."""
+
+    mock_data = mocker.mock_layers(
+        2,
+        600,
+        30,
+        [
+            {"height": 1000, "height_std": 10, "sky_cov_frac": 0.5, "period": 100, "amplitude": 0},
+            {"height": 1600, "height_std": 10, "sky_cov_frac": 0.5, "period": 100, "amplitude": 0},
+        ],
+    )
+    chunk = CeiloChunk(mock_data)
+    chunk.find_slices()
+    chunk.find_groups()
+    chunk.find_layers()
+
+    layers_before = chunk.layers.copy()
+    assert chunk.prms["DOWNSAMPLING_PRMS"]["min_sep_vals"] is None
+    chunk.downsample_layers()
+    pd.testing.assert_frame_equal(chunk.layers, layers_before)
+
+
+@mark.parametrize(
+    "heights,min_sep_vals,min_sep_lims,nlayers_expected",
+    [
+        param([250.0, 800.0, 1200.0], [250, 1000], [10000], 3, id="gt min sep"),
+        param([250.0, 500.0, 1200.0], [250, 1000], [10000], 3, id="eq min sep"),
+        param([250.0, 350.0, 1200.0], [250, 1000], [10000], 2, id="lt min sep single merge"),
+        param([250.0, 350.0, 500.0], [250, 1000], [10000], 2, id="multiple overlaps no second merge"),
+        param([250.0, 350.0, 400.0], [250, 1000], [10000], 1, id="multiple overlaps with second merge"),
+        param([1000.0, 1600.0, 2200.0], [500, 1000], [5000], 3, id="altitude dependent below threshold"),
+        param([6000.0, 6600.0, 7800.0], [500, 1000], [5000], 2, id="altitude dependent above threshold"),
+    ],
+)
+def test_downsample_layers_merging(
+    heights: list[float],
+    min_sep_vals: list[float],
+    min_sep_lims: list[float],
+    nlayers_expected: int,
+):
+    """Test iterative altitude-dependent merging in downsample_layers."""
+
+    fake_hits = [h for h in heights for _ in range(50)]
+    n_tot = len(fake_hits)
+    fake_data = pd.DataFrame(
+        {
+            "ceilo": pd.Series(["Ceilometer.PO"] * n_tot, dtype=pd.StringDtype()),
+            "dt": np.arange(-n_tot * 10, 0, 10, dtype=np.float64),
+            "height": np.array(fake_hits, dtype=np.float64),
+            "type": np.ones(n_tot, dtype=int),
+        }
+    )
+    chunk = CeiloChunk(
+        fake_data,
+        prms={"DOWNSAMPLING_PRMS": {"min_sep_vals": min_sep_vals, "min_sep_lims": min_sep_lims}},
+    )
+    chunk.data["layer_id"] = [idx + 1 for idx in range(len(heights)) for _ in range(50)]
+    chunk.metarize(which="layers")
+
+    chunk.downsample_layers()
+
+    assert chunk.n_layers == nlayers_expected
+    assert len(chunk.layers) == nlayers_expected
+
+    # Every pair of adjacent final layers must satisfy the altitude-dependent separation
+    base_heights = chunk.layers["height_base"].to_numpy()
+    for lower_h, upper_h in zip(base_heights[:-1], base_heights[1:]):
+        req_sep = chunk._get_min_sep_for_height(float(upper_h), min_sep_lims=min_sep_lims, min_sep_vals=min_sep_vals)
+        assert upper_h - lower_h >= req_sep
+
+    # Calling downsample_layers again with the same parameters must be idempotent
+    layers_after_first = chunk.layers.copy()
+    chunk.downsample_layers()
+    pd.testing.assert_frame_equal(chunk.layers, layers_after_first)
+
+
+def test_downsample_layers_recomputes_metar_and_deduplicates_hits():
+    """Test that merged layers deduplicate simultaneous hits from the same ceilometer."""
+
+    dts = np.arange(-1200, 0, 30, dtype=np.float64)
+    n_steps = len(dts)
+    fake_data = pd.DataFrame(
+        {
+            "ceilo": pd.Series(["ceilo1"] * (2 * n_steps), dtype=pd.StringDtype()),
+            "dt": np.concatenate([dts, dts]),
+            "height": np.concatenate([np.full(n_steps, 1000.0), np.full(n_steps, 1400.0)]),
+            "type": np.concatenate([np.ones(n_steps, dtype=int), np.full(n_steps, 2, dtype=int)]),
+        }
+    )
+    chunk = CeiloChunk(fake_data)
+    chunk.find_slices()
+    chunk.find_groups()
+    chunk.find_layers()
+    assert chunk.n_layers == 2
+
+    chunk.downsample_layers(min_sep_vals=[500], min_sep_lims=[])
+
+    assert chunk.n_layers == 1
+    assert chunk.layers.loc[0, "n_hits"] == n_steps
+    assert chunk.layers.loc[0, "perc"] == 100.0
+    assert chunk.layers.loc[0, "okta"] == 8
+    assert chunk.layers.loc[0, "height_base"] == 1000.0
+    assert chunk.metar_msg() == "OVC010"
+
+
+def test_downsample_layers_no_clouds():
+    """Test downsampling when no cloud hits are present."""
+
+    mock_data = mocker.mock_layers(
+        2,
+        600,
+        30,
+        [{"height": 1000, "height_std": 10, "sky_cov_frac": 0, "period": 100, "amplitude": 0}],
+    )
+    chunk = CeiloChunk(mock_data, prms={"DOWNSAMPLING_PRMS": {"min_sep_vals": [500]}})
+    chunk.find_slices()
+    chunk.find_groups()
+    chunk.find_layers()
+    chunk.downsample_layers()
+
+    assert chunk.n_layers == 0
+    assert chunk.metar_msg() == "NCD"
+
+
+def test_downsample_layers_respects_excluded_ceilo():
+    """Test that base height recalculation during downsampling respects EXCLUDE_FOR_BASE_HEIGHT_CALC."""
+
+    dts = np.arange(-300, 0, 10, dtype=np.float64)
+    n_steps = len(dts)
+    # Layer 1: ceilo1 at 1000 ft, ceilo2 at 800 ft (excluded)
+    # Layer 2: ceilo1 at 1300 ft, ceilo2 at 1300 ft
+    # Layer 3: ceilo1 at 1500 ft, ceilo2 at 1500 ft
+    # With BASE_LVL_HEIGHT_PERC=50 and ceilo2 excluded:
+    #   base(L1)=1000, base(L2)=1300, base(L3)=1500; min_sep=400 merges L1+L2 -> merged base ~1150,
+    #   then L3 (1500) is 350 < 400 -> merges all 3. Without excluding ceilo2, L1 base=800 so L1+L2 diff=500 >= 400!
+    fake_data = pd.DataFrame(
+        {
+            "ceilo": pd.Series(
+                ["ceilo1"] * n_steps + ["ceilo2"] * n_steps + ["ceilo1"] * n_steps + ["ceilo1"] * n_steps,
+                dtype=pd.StringDtype(),
+            ),
+            "dt": np.concatenate([dts, dts, dts - 400.0, dts - 800.0]),
+            "height": np.concatenate(
+                [
+                    np.full(n_steps, 1000.0),
+                    np.full(n_steps, 800.0),
+                    np.full(n_steps, 1300.0),
+                    np.full(n_steps, 1500.0),
+                ]
+            ),
+            "type": np.ones(4 * n_steps, dtype=int),
+        }
+    )
+    chunk = CeiloChunk(
+        fake_data,
+        prms={
+            "BASE_LVL_HEIGHT_PERC": 50,
+            "EXCLUDE_FOR_BASE_HEIGHT_CALC": ["ceilo2"],
+            "DOWNSAMPLING_PRMS": {"min_sep_vals": [400], "min_sep_lims": []},
+        },
+    )
+    chunk.data["layer_id"] = [1] * (2 * n_steps) + [2] * n_steps + [3] * n_steps
+    chunk.metarize(which="layers")
+    chunk.downsample_layers()
+
+    assert chunk.n_layers == 1
+    assert chunk.layers.loc[0, "height_base"] == 1300.0
+
+
+@mark.parametrize(
+    "min_sep_vals,min_sep_lims",
+    [
+        param([], [], id="empty vals"),
+        param([250, 1000], [], id="too few lims"),
+        param([250, 1000], [5000, 10000], id="too many lims"),
+        param([-100], [], id="negative val"),
+        param([250, 500, 1000], [10000, 5000], id="decreasing lims"),
+        param([250, 500, 1000], [5000, 5000], id="duplicate lims"),
+        param(500, [], id="non-list vals"),
+        param([float("nan")], [], id="nan val"),
+        param([float("inf")], [], id="inf val"),
+        param([True], [], id="bool val"),
+        param(["250"], [], id="str val"),
+        param([250, 1000], [float("nan")], id="nan lim"),
+        param([250, 1000], [float("inf")], id="inf lim"),
+        param([250, 1000], [False], id="bool lim"),
+    ],
+)
+def test_downsample_layers_invalid_prms(min_sep_vals, min_sep_lims):
+    """Test that invalid downsampling separation parameters raise AmpycloudError."""
+
+    mock_data = mocker.mock_layers(
+        2,
+        600,
+        30,
+        [{"height": 1000, "height_std": 10, "sky_cov_frac": 1.0, "period": 100, "amplitude": 0}],
+    )
+    chunk = CeiloChunk(
+        mock_data,
+        prms={"DOWNSAMPLING_PRMS": {"min_sep_vals": min_sep_vals, "min_sep_lims": min_sep_lims}},
+    )
+    chunk.find_slices()
+    chunk.find_groups()
+    chunk.find_layers()
+
+    with raises(AmpycloudError):
+        chunk.downsample_layers()

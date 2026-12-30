@@ -109,3 +109,15 @@ LAYERING_PRMS:
         delta_mul_gain: 0.95
         # If set, rescale each group between 0 and this value before looking for layers using gmm.
         rescale_0_to_x: 100
+
+# Downsampling parameters (optional final step to merge close cloud layers)
+DOWNSAMPLING_PRMS:
+    # Minimum separation (in ft) between the base heights of final cloud layers
+    # in the bins set by min_sep_lims. Any layers separated by less than this
+    # value will be iteratively merged into one layer from the bottom up.
+    # Set to null to disable the final downsampling step.
+    min_sep_vals: null
+    # Height thresholds (in ft) separating the min_sep_vals elements.
+    # The 0 and +infty extrema are automatically added by ampycloud.
+    # Just list here the intermediate steps.
+    min_sep_lims: []

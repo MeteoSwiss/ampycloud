@@ -71,6 +71,10 @@ algorithm are accessible, as :py:class:`pandas.DataFrame` instances, via the cla
 :py:attr:`ampycloud.ceilo_data.CeiloChunk.slices`, :py:attr:`ampycloud.ceilo_data.CeiloChunk.groups`, and
 :py:attr:`ampycloud.ceilo_data.CeiloChunk.layers`.
 
+An optional final downsampling step (:py:meth:`ampycloud.ceilo_data.CeiloChunk.downsample_layers`,
+configured via ``DOWNSAMPLING_PRMS``) can be enabled to iteratively merge final cloud layers whose
+base heights are closer than a user-specified, altitude-dependent minimum separation.
+
 .. note::
     :py:meth:`ampycloud.ceilo_data.CeiloChunk.metar_msg` relies on
     :py:attr:`ampycloud.ceilo_data.CeiloChunk.layers` to derive the corresponding METAR-like message.
